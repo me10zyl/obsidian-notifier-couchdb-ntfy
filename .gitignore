@@ -1,0 +1,40 @@
+# Build artifacts and generated data
+/target/
+/dist/
+/.firecrawl/
+/vault/
+
+# Local configuration and credentials
+/config.yaml
+/config.yml
+/config.*.yaml
+/config.*.yml
+!/config.example.yaml
+.env
+.env.*
+!.env.example
+.ssh/
+id_rsa
+id_ed25519
+id_ecdsa
+id_dsa
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local planning and progress notes
+/task_plan.md
+/findings.md
+/progress.md
+
+# Editor, OS, and temporary files
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+*.tmp
+*.bak
+scripts/deploy.sh

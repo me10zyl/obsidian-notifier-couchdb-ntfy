@@ -1,0 +1,24 @@
+[Unit]
+Description=Obsidian LiveSync task reminders via ntfy
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=obsidian-notifier
+StateDirectoryMode=0700
+LoadCredential=config.yaml:/etc/obsidian-notifier/config.yaml
+ExecStart=/usr/local/bin/obsidian-notifier --config ${CREDENTIALS_DIRECTORY}/config.yaml
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=45s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

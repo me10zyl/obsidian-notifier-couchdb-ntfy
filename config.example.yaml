@@ -1,0 +1,24 @@
+couchdb:
+  url: "https://couch.example.com"
+  database: "obsidian"
+  username: "obsidian-reader"
+  password: "replace-me"
+
+mysql:
+  url: "mysql://127.0.0.1:3306"
+  database: "obsidian_notifier"
+  username: "notifier"
+  password: "replace-me"
+
+ntfy:
+  url: "https://ntfy.example.com"
+  topic: "obsidian-tasks"
+  # token: "tk_replace_me"
+
+timezone: "Asia/Shanghai"
+sync_interval_secs: 30
+poll_interval_secs: 5
+catch_up_secs: 600
+
+# 不配置时仅在内存中扫描。若启用，请指定服务独占目录，不要指向主 Vault。
+# vault_dir: "/var/lib/obsidian-notifier/vault"
