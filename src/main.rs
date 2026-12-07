@@ -1,6 +1,7 @@
 mod config;
 mod couch;
 mod db;
+mod e2ee;
 mod tasks;
 
 use anyhow::{Context, Result, bail};

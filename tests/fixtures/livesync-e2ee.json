@@ -1,0 +1,11 @@
+{
+  "passphrase": "fixture🔑",
+  "salt": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "metadata": "%=0XTbqKTIGe6yXVm6LC8wIhAscSO5MxZAvVyke9oQgaSjl0lJ+wSSf5LBfqaO6tm/u8YaSptcjkQQ6n2936sN1Jnq3i51OwJuvKinLlAI6V/kGHRMKy2s8AvpbbH8oRPARswsggnncxlu/omu5EYy/Nyx/PyUYM+lxEEaq2KphLgpptNx6npmYXSQkSlCApv2OC1+5rY=",
+  "chunk": "\u000eLZ\u001dU7XV9wwyz8hLCimtCHPNsfAycE1NKa+ostAP9rWMytM3zXArd0k2LM0PSgsP8rTMLQ3xckwzMY3wLwnJT3EPjnJxjCg3Tqsqr8pw8ckujHAzSfQw98rSj6z0CfZx8Y2IzAlwdM+P8Ey3tQUA",
+  "eden": "%=QLh3PlAP3pxhvFRKq10CESYVS8C6RkeKzasdmHGD7dm7xbQtwD8fWsG2V5+S0DeWTI5HFeDpcYLd1F/zvkH6k7mxfNoiEpoUR42GBWVVa7UhQYzWhMz2HurMqwtsul7wXN/7Yl/6s1Zfa5eduz0K4g==",
+  "v1": "[\"kmbqsYtEMOD4XF8kF52uBTvDPUGbP4tx\",\"2fceaa76a401578c01091dc701000000\",\"d7598833d81b83a17dbf27955b7ddbbe\"]",
+  "v2": "%2fceaa76a401578c01091dc702000000e61fb04cf4d8ebf65c1fe56d724d82a8dJDFWJSIlZMzPlylVgoaBlcsxmix0g==",
+  "v3": "%~767b653d6b6c6b67015338e2SUdtii7wfiLNcVZhsyKyrOS/gQdQNA==",
+  "legacy_path": "%912044ca1e6cbb14ecd1204a25edeb7245e5c45ab37311721bf2d38bc9b1c8117ym9vrMmv06UYNT9Q8kxmf3kXQzbQITxJxOQiM/C"
+}

@@ -1,4 +1,7 @@
-use crate::config::{Couch, endpoint, json};
+use crate::{
+    config::{Couch, endpoint, json},
+    e2ee::{Decryptor, MissingVaultSalt},
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{Client, RequestBuilder};
@@ -73,7 +76,46 @@ pub async fn snapshot(
         &sequence(client, couch).await? == before,
         "CouchDB 在下载期间发生变化，稍后重试"
     );
-    tokio::task::spawn_blocking(move || notes(&docs)).await?
+    let docs = std::sync::Arc::new(docs);
+    let decode = |salt| {
+        let docs = docs.clone();
+        let passphrase = couch.e2ee_passphrase.clone().map(zeroize::Zeroizing::new);
+        tokio::task::spawn_blocking(move || {
+            notes(
+                &docs,
+                &mut Decryptor::new(passphrase.as_deref().map(String::as_str), salt),
+            )
+        })
+    };
+    match decode(None).await? {
+        Err(err) if err.is::<MissingVaultSalt>() => {
+            let url = endpoint(
+                &couch.url,
+                &[
+                    &couch.database,
+                    "_local",
+                    "obsidian_livesync_sync_parameters",
+                ],
+            )?;
+            let params: Value = json(auth(client.get(url), couch))
+                .await
+                .context("无法读取 LiveSync 同步参数文档，HKDF 解密需要该文档中的 PBKDF2 盐")?;
+            let mut salt = [0; 32];
+            let encoded = params["pbkdf2salt"]
+                .as_str()
+                .context("LiveSync 同步参数缺少 pbkdf2salt")?;
+            ensure!(
+                STANDARD.decode_slice(encoded, &mut salt).ok() == Some(salt.len()),
+                "无效的 LiveSync PBKDF2 盐"
+            );
+            ensure!(
+                &sequence(client, couch).await? == before,
+                "CouchDB 在下载期间发生变化，稍后重试"
+            );
+            decode(Some(salt)).await?
+        }
+        result => result,
+    }
 }
 
 fn flag(doc: &Value, key: &str) -> bool {
@@ -95,13 +137,9 @@ fn clean_path(name: &str) -> Result<PathBuf> {
 
 const COMPRESSED: &str = "\u{000e}LZ\u{001d}";
 
-fn wire_data(value: &Value) -> Result<std::borrow::Cow<'_, str>> {
+fn decompress(raw: &str) -> Result<std::borrow::Cow<'_, str>> {
     use std::{borrow::Cow, io::Read};
-    ensure!(!flag(value, "e_"), "不支持加密的 LiveSync 内容");
-    let raw = value["data"]
-        .as_str()
-        .context("LiveSync 内容缺少字符串 data")?;
-    let data = if let Some(payload) = raw.strip_prefix(COMPRESSED) {
+    Ok(if let Some(payload) = raw.strip_prefix(COMPRESSED) {
         let (was_base64, payload) = payload
             .strip_prefix('~')
             .map_or((false, payload), |p| (true, p));
@@ -125,21 +163,61 @@ fn wire_data(value: &Value) -> Result<std::borrow::Cow<'_, str>> {
         })
     } else {
         Cow::Borrowed(raw)
-    };
-    ensure!(
-        !data.starts_with("%=") && !data.starts_with("%~"),
-        "不支持加密的 LiveSync 内容"
-    );
-    Ok(data)
+    })
 }
 
-fn content(doc: &Value, kind: &str, docs: &HashMap<String, Value>) -> Result<String> {
+fn legacy_ciphertext(data: &str) -> bool {
+    let hex = |part: &str| part.bytes().all(|b| b.is_ascii_hexdigit());
+    let payload = |part: &str| {
+        part.len() >= 24
+            && part.len().is_multiple_of(4)
+            && part
+                .trim_end_matches('=')
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    };
+    if let Some(data) = data.strip_prefix('%') {
+        return data.get(..64).is_some_and(hex) && payload(&data[64..]);
+    }
+    data.starts_with('[')
+        && serde_json::from_str::<[&str; 3]>(data).is_ok_and(|[ct, iv, salt]| {
+            iv.len() == 32 && salt.len() == 32 && hex(iv) && hex(salt) && payload(ct)
+        })
+}
+
+fn wire_data(
+    value: &Value,
+    encrypted_chunk_id: bool,
+    decryptor: &mut Decryptor<'_>,
+) -> Result<String> {
+    let data = decompress(
+        value["data"]
+            .as_str()
+            .context("LiveSync 内容缺少字符串 data")?,
+    )?;
+    if flag(value, "e_")
+        || data.starts_with("%=")
+        || data.starts_with("%~")
+        || (encrypted_chunk_id && legacy_ciphertext(&data))
+    {
+        let plaintext = decryptor.decrypt(&data)?;
+        return Ok(decompress(&plaintext)?.into_owned());
+    }
+    Ok(data.into_owned())
+}
+
+fn content(
+    doc: &Value,
+    kind: &str,
+    docs: &HashMap<String, Value>,
+    decryptor: &mut Decryptor<'_>,
+) -> Result<String> {
     match kind {
         "markdown" => Ok(doc["content"]
             .as_str()
             .context("Markdown 文档缺少字符串 content")?
             .to_owned()),
-        "notes" => Ok(wire_data(doc)?.into_owned()),
+        "notes" => wire_data(doc, false, decryptor),
         "plain" | "newnote" => {
             let mut result = Vec::new();
             for child in doc["children"]
@@ -153,7 +231,7 @@ fn content(doc: &Value, kind: &str, docs: &HashMap<String, Value>) -> Result<Str
                     .or_else(|| doc["eden"].get(id))
                     .filter(|c| c.is_object())
                     .ok_or_else(|| anyhow!("缺少 LiveSync chunk（等候同步完整）"))?;
-                let data = wire_data(chunk)?;
+                let data = wire_data(chunk, id.starts_with("h:+"), decryptor)?;
                 if kind == "newnote" {
                     result.extend(
                         STANDARD
@@ -170,7 +248,10 @@ fn content(doc: &Value, kind: &str, docs: &HashMap<String, Value>) -> Result<Str
     }
 }
 
-fn notes(docs: &HashMap<String, Value>) -> Result<Vec<(String, String)>> {
+fn notes(
+    docs: &HashMap<String, Value>,
+    decryptor: &mut Decryptor<'_>,
+) -> Result<Vec<(String, String)>> {
     let mut notes = std::collections::BTreeMap::new();
     for (id, doc) in docs {
         if flag(doc, "deleted")
@@ -196,10 +277,25 @@ fn notes(docs: &HashMap<String, Value>) -> Result<Vec<(String, String)>> {
             None if kind == "notes" => id,
             None => anyhow::bail!("Markdown/LiveSync 文档缺少路径"),
         };
-        ensure!(
-            !id.starts_with("f:") && !name.starts_with(['%', '\\']) && !name.starts_with("/\\:"),
-            "不支持路径加密的 LiveSync 文档"
-        );
+        let mut metadata = None;
+        let decoded_path;
+        let name = if let Some(ciphertext) = name.strip_prefix("/\\:") {
+            let plain = decryptor
+                .decrypt(ciphertext)
+                .context("解密 LiveSync 笔记元数据")?;
+            let parsed: Value =
+                serde_json::from_str(&plain).map_err(|_| anyhow!("无效的 LiveSync 元数据 JSON"))?;
+            metadata = Some(parsed);
+            metadata.as_ref().unwrap()["path"]
+                .as_str()
+                .context("LiveSync 元数据缺少路径")?
+        } else if id.starts_with("f:") && name.starts_with('%') {
+            decoded_path = decryptor.decrypt(name).context("解密 LiveSync 笔记路径")?;
+            &decoded_path
+        } else {
+            ensure!(!id.starts_with("f:"), "无法识别 LiveSync 混淆路径格式");
+            name
+        };
         if !name
             .rsplit('.')
             .next()
@@ -209,12 +305,42 @@ fn notes(docs: &HashMap<String, Value>) -> Result<Vec<(String, String)>> {
             continue;
         }
         clean_path(name)?;
-        ensure!(
-            doc["eden"].get("h:++encrypted").is_none()
-                && doc["eden"].get("h:++encrypted-hkdf").is_none(),
-            "不支持加密的 LiveSync 内联分片"
-        );
-        let text = content(doc, kind, docs).with_context(|| format!("读取 Markdown {name:?}"))?;
+        let encrypted_eden = ["h:++encrypted", "h:++encrypted-hkdf"];
+        let needs_eden = encrypted_eden
+            .iter()
+            .any(|key| doc["eden"].get(key).is_some());
+        let mut decoded;
+        let doc = if metadata.is_some() || needs_eden {
+            decoded = doc.clone();
+            if let Some(meta) = metadata.as_ref()
+                && matches!(kind, "plain" | "newnote")
+            {
+                ensure!(
+                    meta["children"].is_array(),
+                    "LiveSync 加密元数据缺少 children 数组"
+                );
+                decoded["children"] = meta["children"].clone();
+            }
+            if needs_eden {
+                let mut eden = serde_json::Map::new();
+                for key in encrypted_eden {
+                    if let Some(wrapper) = doc["eden"].get(key) {
+                        let raw = wrapper["data"]
+                            .as_str()
+                            .context("LiveSync 加密内联分片缺少 data")?;
+                        let plain = decryptor.decrypt(raw).context("解密 LiveSync 内联分片")?;
+                        let part: serde_json::Map<String, Value> = serde_json::from_str(&plain)
+                            .map_err(|_| anyhow!("无效的 LiveSync 内联分片 JSON"))?;
+                        eden.extend(part);
+                    }
+                }
+                decoded["eden"] = Value::Object(eden);
+            }
+            &decoded
+        } else {
+            doc
+        };
+        let text = content(doc, kind, docs, decryptor).context("读取 LiveSync/Markdown 正文")?;
         ensure!(
             notes.insert(name.to_owned(), text).is_none(),
             "快照存在重复的 Markdown 路径"
@@ -305,7 +431,11 @@ mod tests {
                 json!({"type":"plain","path":"gone.md","deleted":true}),
             ),
         ]);
-        let stage = materialize(&notes(&docs).unwrap(), root.path()).unwrap();
+        let stage = materialize(
+            &notes(&docs, &mut Decryptor::new(None, None)).unwrap(),
+            root.path(),
+        )
+        .unwrap();
         publish(stage, root.path()).unwrap();
         let current = root.path().join("current");
         assert_eq!(
@@ -318,8 +448,73 @@ mod tests {
         assert_eq!(fs::read_dir(&current).unwrap().count(), 0);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
     }
+    fn fixture() -> Value {
+        // Generated with upstream octagonal-wheels 0.1.57, not this decoder.
+        serde_json::from_str(include_str!("../tests/fixtures/livesync-e2ee.json")).unwrap()
+    }
+
+    #[test]
+    fn legacy_live_sync_works_with_and_without_markers() {
+        let f = fixture();
+        let mut d = Decryptor::new(f["passphrase"].as_str(), None);
+        for variant in ["v1", "v2", "v3"] {
+            assert_eq!(
+                wire_data(&json!({"data": f[variant]}), true, &mut d).unwrap(),
+                "中文"
+            );
+        }
+        let docs = HashMap::from([
+            (
+                "f:legacy".into(),
+                json!({"type":"plain","path":f["legacy_path"],"children":["h:+legacy"]}),
+            ),
+            (
+                "h:+legacy".into(),
+                json!({"type":"leaf","data":f["v2"],"e_":true}),
+            ),
+        ]);
+        assert_eq!(
+            notes(&docs, &mut d).unwrap(),
+            vec![("目录/Note.md".into(), "中文".into())]
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_incorrect_e2ee_passphrase_and_corrupt_data() {
+        let f = fixture();
+        let doc = json!({"data":f["chunk"],"e_":true});
+        let mut salt = [0; 32];
+        STANDARD
+            .decode_slice(f["salt"].as_str().unwrap(), &mut salt)
+            .unwrap();
+        assert!(
+            wire_data(&doc, true, &mut Decryptor::new(None, None))
+                .unwrap_err()
+                .to_string()
+                .contains("couchdb.e2ee_passphrase")
+        );
+        assert!(wire_data(&doc, true, &mut Decryptor::new(Some("wrong"), Some(salt))).is_err());
+        assert!(
+            wire_data(
+                &json!({"data":"%=broken","e_":true}),
+                true,
+                &mut Decryptor::new(f["passphrase"].as_str(), Some(salt))
+            )
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn couch_paginates_and_reassembles_a_split_task() {
+        mock_snapshot(false).await;
+    }
+
+    #[tokio::test]
+    async fn couch_fetches_salt_and_reassembles_encrypted_path_chunks_and_eden() {
+        mock_snapshot(true).await;
+    }
+
+    async fn mock_snapshot(encrypted: bool) {
         use std::{
             io::{BufRead, BufReader, Write},
             net::TcpListener,
@@ -327,7 +522,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for step in 0..4 {
+            let f = fixture();
+            for step in 0..if encrypted { 6 } else { 4 } {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(&stream);
                 let mut request = String::new();
@@ -343,20 +539,30 @@ mod tests {
                         .any(|h| h.eq_ignore_ascii_case("authorization: Basic dTpw"))
                 );
                 let response = match step {
-                    0 | 3 => { assert!(request.starts_with("GET /vault HTTP/")); json!({"update_seq":"7-a"}) },
+                    0 | 3 | 5 => { assert!(request.starts_with("GET /vault HTTP/")); json!({"update_seq":"7-a"}) },
+                    4 => {
+                        assert!(request.starts_with("GET /vault/_local/obsidian_livesync_sync_parameters HTTP/"));
+                        json!({"pbkdf2salt":f["salt"]})
+                    },
                     1 => {
                         assert!(request.starts_with("GET /vault/_all_docs?include_docs=true&limit=501 "));
                         let mut rows = (0..499).map(|i| json!({"id":format!("d{i:03}"), "doc":{}})).collect::<Vec<_>>();
-                        rows.push(json!({"id":"h:first", "doc":{"type":"leaf","data":"- [ ] 喝水 10:"}}));
+                        rows.push(if encrypted {
+                            json!({"id":"h:first", "doc":{"type":"leaf","data":f["chunk"],"e_":true}})
+                        } else { json!({"id":"h:first", "doc":{"type":"leaf","data":"- [ ] 喝水 10:"}}) });
                         rows.push(json!({"id":"h:second", "doc":{"type":"leaf","data":"00 📅 2026-08-01"}}));
                         json!({"rows":rows})
                     },
                     _ => {
                         assert!(request.contains("&startkey=%22h%3Asecond%22 "));
-                        json!({"rows":[
-                            {"id":"h:second", "doc":{"type":"leaf","data":"00 📅 2026-08-01"}},
-                            {"id":"note.md", "doc":{"type":"plain","path":"Note.md","children":["h:first","h:second"]}}
-                        ]})
+                        if encrypted {
+                            json!({"rows":[{"id":"f:note", "doc":{"type":"plain","path":format!("/\\:{}", f["metadata"].as_str().unwrap()),"children":[],"eden":{"h:++encrypted-hkdf":{"data":f["eden"]}}}}]})
+                        } else {
+                            json!({"rows":[
+                                {"id":"h:second", "doc":{"type":"leaf","data":"00 📅 2026-08-01"}},
+                                {"id":"note.md", "doc":{"type":"plain","path":"Note.md","children":["h:first","h:second"]}}
+                            ]})
+                        }
                     }
                 }.to_string();
                 write!(
@@ -377,11 +583,21 @@ mod tests {
             database: "vault".into(),
             username: Some("u".into()),
             password: Some("p".into()),
+            e2ee_passphrase: encrypted
+                .then(|| fixture()["passphrase"].as_str().unwrap().to_owned()),
         };
         let seq = sequence(&client, &c).await.unwrap();
         let notes = snapshot(&client, &c, &seq).await.unwrap();
         server.join().unwrap();
         assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes[0].0,
+            if encrypted {
+                "目录/Note.md"
+            } else {
+                "Note.md"
+            }
+        );
         assert_eq!(
             crate::tasks::scan(&notes[0].0, &notes[0].1)[0].description,
             "喝水"
@@ -396,7 +612,10 @@ mod tests {
             if prefix == "~" {
                 expected = STANDARD.encode(expected);
             }
-            assert_eq!(wire_data(&doc).unwrap(), expected);
+            assert_eq!(
+                wire_data(&doc, false, &mut Decryptor::new(None, None)).unwrap(),
+                expected
+            );
         }
     }
     #[test]
@@ -409,7 +628,13 @@ mod tests {
             json!({"type":"plain","path":"A.md","children":["h:1"]}),
             json!({"type":"plain","path":"/\\:ciphertext","children":[]}),
         ] {
-            assert!(notes(&HashMap::from([("a".into(), doc)])).is_err());
+            assert!(
+                notes(
+                    &HashMap::from([("a".into(), doc)]),
+                    &mut Decryptor::new(None, None)
+                )
+                .is_err()
+            );
         }
         assert!(!root.path().join("current").exists());
     }

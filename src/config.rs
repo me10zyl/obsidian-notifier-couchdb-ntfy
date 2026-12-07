@@ -28,6 +28,7 @@ pub struct Couch {
     pub database: String,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub e2ee_passphrase: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -125,6 +126,13 @@ impl Config {
         ensure!(
             c.couchdb.username.is_some() == c.couchdb.password.is_some(),
             "CouchDB 用户名和密码必须同时配置"
+        );
+        ensure!(
+            c.couchdb
+                .e2ee_passphrase
+                .as_deref()
+                .is_none_or(|p| !p.is_empty()),
+            "couchdb.e2ee_passphrase 不能为空字符串；未开启 E2EE 时请省略"
         );
         ensure!(
             !c.couchdb.database.is_empty() && !matches!(c.couchdb.database.as_str(), "." | ".."),

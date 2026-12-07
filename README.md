@@ -6,7 +6,7 @@
 
 - CouchDB 的 `_find` 查询的是单份 JSON 文档，不能把 LiveSync 的笔记元数据和多个 `leaf` 正文分片拼成 Markdown；任务行还可能横跨分片。因此程序只读 CouchDB 的 `_all_docs`，按 `children` 顺序重组后扫描。默认只在内存中处理，不落地 Vault。可设置 `vault_dir`，程序会维护 `<vault_dir>/current` 只读用途的镜像视图；必须用专用目录，不要指向已有 Vault。
 - 启动时读取快照；之后轮询 `update_seq`，仅在序列变化时重新分页拉取整个数据库。适合中小 Vault；不是 `_changes` 增量同步。快照拉取前后序列必须一致，缺块、解析失败或 CouchDB 不可达时保留 MySQL 最后成功同步的数据，并暂停新提醒，等待恢复。
-- 支持未开启端到端加密/路径混淆的 LiveSync `plain`、`newnote` 和旧版内联 `notes`，包括 raw DEFLATE 压缩和 `eden` 分片。**不支持 E2EE、路径加密或 chunk pack。** 不要为本服务直接关闭现有 Vault 的 E2EE；有加密需求可使用受控的单独明文源。测试/导入也可使用 `{ "type": "markdown", "path": "Notes/Todo.md", "content": "..." }` 的简单文档。
+- 支持 LiveSync `plain`、`newnote` 和旧版内联 `notes`，包括 raw DEFLATE 压缩、`eden` 分片和 E2EE。支持当前 HKDF 和旧版 AES-GCM 密文，以及加密路径与内联分片。**不支持 chunk pack。** 测试/导入也可使用 `{ "type": "markdown", "path": "Notes/Todo.md", "content": "..." }` 的简单文档。
 - [Self-hosted LiveSync](https://github.com/vrtmrz/obsidian-livesync) · [CouchDB `_all_docs`](https://docs.couchdb.org/en/stable/api/database/bulk-api.html#db-all-docs)
 
 ## 任务和提醒规则
@@ -67,7 +67,15 @@ sudo journalctl -u obsidian-notifier -f
 SSH_HOST=placeholder ./scripts/deploy.sh
 ```
 
-将 `placeholder` 替换为服务器域名、IPv4 地址或 SSH 别名；非标准端口可设置 `SSH_PORT`。脚本会先调用 `package.sh` 构建并打包，成功后使用本机 `~/.ssh/id_rsa` 以 `root` 登录（服务器仅安装对应公钥），将安装包同步到 `/root/tomcat/obsidian-notifier-couchdb-ntfy/`。新二进制会先校验现有 YAML，再替换 `/usr/local/bin/obsidian-notifier` 并执行 `systemctl restart obsidian-notifier.service`；不会上传或覆盖服务器上的配置。若部署 MUSL 包，将 `x86_64-unknown-linux-musl` 作为 `deploy.sh` 的参数。
+将 `placeholder` 替换为服务器域名、IPv4 地址或 SSH 别名；非标准端口可设置 `SSH_PORT`。脚本会先调用 `package.sh` 构建并打包，成功后使用本机 `~/.ssh/id_rsa` 以 `root` 登录（服务器仅安装对应公钥），将安装包同步到 `/root/tomcat/obsidian-notifier-couchdb-ntfy/`，并直接解压到该目录，不创建子目录。新二进制会先校验现有 YAML，再替换 `/usr/local/bin/obsidian-notifier` 并执行 `systemctl restart obsidian-notifier.service`；不会上传或覆盖服务器上的配置。若部署 MUSL 包，将 `x86_64-unknown-linux-musl` 作为 `deploy.sh` 的参数。
+
+### LiveSync E2EE
+
+在现有配置的 `couchdb:` 区块添加 `e2ee_passphrase: '你的 LiveSync 加密口令'`。它必须与 Obsidian Self-hosted LiveSync 插件中的 E2EE 口令完全一致，不是 CouchDB 的登录密码。未启用 E2EE 时省略此项，无需修改 Obsidian 的同步设置。
+
+遇到 HKDF 密文时，服务自动读取 `<数据库>/_local/obsidian_livesync_sync_parameters` 获取 `pbkdf2salt`。若读取失败，请确认 LiveSync 已完成初始化，以及 CouchDB 账号和反向代理允许读取此文档。口令错误、缺失分片或密文损坏会使本次同步失败，不覆盖上一份任务数据。
+
+升级二进制、保存配置后，执行 `sudo systemctl restart obsidian-notifier`，用 `sudo journalctl -u obsidian-notifier -f` 查看同步结果。请保持配置文件权限为 `600`，不要提交真实口令。默认不保存解密后的 Markdown 文件；配置 `vault_dir` 会写入明文镜像。任务内容仍会写入 MySQL，提醒内容会发送到 ntfy。
 
 ## 测试
 

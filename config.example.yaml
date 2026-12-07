@@ -3,6 +3,8 @@ couchdb:
   database: "obsidian"
   username: "obsidian-reader"
   password: "replace-me"
+  # 开启 LiveSync E2EE 时填写 Obsidian 插件中相同的加密口令，不是 CouchDB 密码。
+  # e2ee_passphrase: 'replace-with-LiveSync-passphrase'
 
 mysql:
   url: "mysql://127.0.0.1:3306"
