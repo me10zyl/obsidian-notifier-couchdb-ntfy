@@ -10,7 +10,7 @@ use std::{
 static CHECK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?:[-+*]|\d+[.)])\s+\[([xX /-])\]\s+(.*)$").unwrap());
 static TIME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:[01][0-9]|2[0-3]):[0-5][0-9]\b").unwrap());
+    LazyLock::new(|| Regex::new(r"\b(?:[01]?[0-9]|2[0-3]):[0-5][0-9]\b").unwrap());
 static MARK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("[🛫⏳📅🔁✅❌➕🔺⏫🔼🔽⏬]\u{fe0f}?").unwrap());
 static DATE: LazyLock<Regex> =
@@ -64,6 +64,52 @@ impl Repeat {
             }
         }
     }
+}
+
+pub fn next_slot(
+    dates: [Option<NaiveDate>; 3],
+    time: NaiveTime,
+    repeat: Option<Repeat>,
+    tz: Tz,
+    from: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let local_date = from.with_timezone(&tz).date_naive();
+    dates
+        .into_iter()
+        .flatten()
+        .filter_map(|anchor| {
+            let mut index = match repeat {
+                Some(Repeat::Days(step)) => (local_date - anchor).num_days().max(0) as u32 / step,
+                Some(Repeat::Months(step)) => {
+                    let months = (local_date.year() - anchor.year()) * 12
+                        + local_date.month() as i32
+                        - anchor.month() as i32;
+                    months.max(0) as u32 / step
+                }
+                None => 0,
+            };
+            loop {
+                let date = match repeat {
+                    Some(Repeat::Days(step)) => anchor
+                        .checked_add_days(chrono::Days::new(u64::from(index) * u64::from(step)))?,
+                    Some(Repeat::Months(step)) => {
+                        anchor.checked_add_months(Months::new(index.checked_mul(step)?))?
+                    }
+                    None => anchor,
+                };
+                if date.year() > 9999 {
+                    return None;
+                }
+                if let Some(at) = tz.from_local_datetime(&date.and_time(time)).earliest()
+                    && at >= from
+                {
+                    return Some(at.to_utc());
+                }
+                repeat?;
+                index += 1;
+            }
+        })
+        .min()
 }
 
 pub fn due_slots(
@@ -235,6 +281,66 @@ mod tests {
         let b = scan("a.md", "\n- [x] new title 11:00 📅 2025-02-01 ^ticket");
         assert_eq!(a[0].id, b[0].id);
     }
+    #[test]
+    fn single_digit_hour_keeps_task_identity() {
+        let a = scan("a.md", "- [ ] 买菜 09:00 📅 2026-06-01");
+        let b = scan("a.md", "- [ ] 买菜 9:00 📅 2026-06-01");
+        assert_eq!(b.len(), 1);
+        assert_eq!(a[0].id, b[0].id);
+        assert_eq!(a[0].time, b[0].time);
+        assert_eq!(b[0].description, "买菜");
+        assert!(scan("a.md", "- [ ] 买菜 9:60 📅 2026-06-01").is_empty());
+    }
+
+    #[test]
+    fn next_slot_handles_multiple_dates_and_expired_one_offs() {
+        let dates = [
+            NaiveDate::from_ymd_opt(2026, 6, 1),
+            NaiveDate::from_ymd_opt(2046, 6, 2),
+            None,
+        ];
+        let time = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+        let from = Utc.with_ymd_and_hms(2026, 6, 2, 0, 0, 0).unwrap();
+        let tz = chrono_tz::Asia::Shanghai;
+        assert_eq!(
+            next_slot(dates, time, None, tz, from),
+            Utc.with_ymd_and_hms(2046, 6, 2, 1, 0, 0).single()
+        );
+        assert_eq!(
+            next_slot([dates[0], None, None], time, None, tz, from),
+            None
+        );
+    }
+
+    #[test]
+    fn next_slot_skips_dst_gap_and_resumes_month_end_anchor() {
+        let time = NaiveTime::from_hms_opt(2, 30, 0).unwrap();
+        let from = Utc.with_ymd_and_hms(2026, 3, 8, 0, 0, 0).unwrap();
+        let dates = [NaiveDate::from_ymd_opt(2026, 3, 7), None, None];
+        assert_eq!(
+            next_slot(
+                dates,
+                time,
+                Repeat::parse("every day"),
+                chrono_tz::America::New_York,
+                from
+            ),
+            Utc.with_ymd_and_hms(2026, 3, 9, 6, 30, 0).single()
+        );
+        let dates = [NaiveDate::from_ymd_opt(2026, 1, 31), None, None];
+        let from = Utc.with_ymd_and_hms(2026, 2, 28, 2, 30, 1).unwrap();
+        assert_eq!(
+            next_slot(
+                dates,
+                time,
+                Repeat::parse("every month"),
+                chrono_tz::UTC,
+                from
+            ),
+            Utc.with_ymd_and_hms(2026, 3, 31, 2, 30, 0).single()
+        );
+    }
+
     #[test]
     fn monthly_clamps_and_deduplicates_dates() {
         let day = NaiveDate::from_ymd_opt(2026, 1, 31);

@@ -21,6 +21,8 @@ timezone: "Asia/Shanghai"
 sync_interval_secs: 30
 poll_interval_secs: 5
 catch_up_secs: 600
+# 只读任务接口 GET /tasks 无内置认证，默认仅本机可访问。
+http_bind: "127.0.0.1:32575"
 
 # 不配置时仅在内存中扫描。若启用，请指定服务独占目录，不要指向主 Vault。
 # vault_dir: "/var/lib/obsidian-notifier/vault"

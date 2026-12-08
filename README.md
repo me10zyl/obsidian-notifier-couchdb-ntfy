@@ -18,14 +18,14 @@
 - [-] 已取消 14:30 📅 2026-08-28
 ```
 
-- 状态只允许 `[ ]` TODO、`[/]` IN_PROGRESS、`[x]`/`[X]` DONE、`[-]` CANCELLED；仅 TODO 发提醒。必须包含元数据前的 24 小时制 `HH:MM` 和至少一个 `YYYY-MM-DD` 日期。支持 🛫 开始、⏳ 计划、📅 截止；有多个日期时分别触发，同一任务同一时刻去重。围栏代码块不扫描。
+- 状态只允许 `[ ]` TODO、`[/]` IN_PROGRESS、`[x]`/`[X]` DONE、`[-]` CANCELLED；仅 TODO 发提醒。必须包含元数据前的 24 小时制 `HH:MM` 或 `H:MM`（`09:00` 与 `9:00` 等同）和至少一个 `YYYY-MM-DD` 日期。支持 🛫 开始、⏳ 计划、📅 截止；有多个日期时分别触发，同一任务同一时刻去重。围栏代码块不扫描。
 - 可选 `🔁 every day/week/month/year` 或 `every N days/weeks/months/years`。每个日期独立作为重复计算的起点；月末缺日时取当月最后一天。不支持 `when done` 等完整 Tasks 语法：未知规则原样入库，仅按原始日期提醒，不生成新任务。
 - 时区为 YAML 中的 IANA 名称；夏令时不存在的本地时间跳过，重叠时间取第一次。支持配置重启/故障后的补发窗口，超窗不补发。
 - 任务状态、日期、删除以最近成功同步的 CouchDB 快照为准。建议加 `^block-id`，修改标题后同一文件内仍能识别为同一任务；无块 ID 时使用路径、标题及同名序号，重命名/移动可能视为新任务。MySQL 记录已投递的 `(task_id, scheduled_at)`，避免正常轮询和重启重复发送；ntfy 已成功接收但来不及写入 MySQL 的极端情况下可能重发。
 
 ## 配置与运行
 
-1. 准备已有的 MySQL 账号，授予目标数据库范围的 `CREATE, SELECT, INSERT, UPDATE, DELETE` 权限。服务启动后会自动创建配置指定的数据库（一个 Vault 对应一个库）和两张表；已有库表及数据不会被初始化覆盖。不需要授予全局权限。CouchDB 使用能够读取 LiveSync 数据库的账号。
+1. 准备已有的 MySQL 账号，授予目标数据库范围的 `CREATE, SELECT, INSERT, UPDATE, DELETE` 权限。服务启动后会自动创建配置指定的数据库（一个 Vault 对应一个库）和两张表；已有库表及数据不会被初始化覆盖。旧库首次升级时会自动添加 `next_notice_time`，该次启动另需目标表的 `ALTER` 权限（或由 DBA 预先执行 `ALTER TABLE obsidian_tasks ADD COLUMN next_notice_time DATETIME NULL;`）。不需要授予全局权限。CouchDB 使用能够读取 LiveSync 数据库的账号。
 2. 复制 `config.example.yaml` 为 `config.yaml`，修改三个服务地址和凭据。MySQL 配置为 `url`、`database`、`username`、`password` 四项；`url` 仅填写 `mysql://主机[:端口]`（可附加 `?ssl-mode=required` 等连接参数），数据库名和凭据不要放进 URL。密码直接写入 YAML 字符串，不需要 URL 编码。**升级时需把旧的完整 MySQL DSN 改成这四项。** 建议使用 HTTPS 和受保护的 ntfy 频道；配置文件含凭据，不要提交。
 3. 订阅 YAML 中配置的 ntfy topic，然后运行：
 
@@ -35,6 +35,23 @@ cargo run --locked --release -- --config ./config.yaml
 ```
 
 服务端在任务到点时直接调用 ntfy，不提前向 ntfy 排程。MySQL 故障会使进程退出，由 systemd 重启；ntfy 故障在补发窗口内重试。
+
+## HTTP 任务查询
+
+默认监听 `127.0.0.1:32575`，可在 YAML 中修改 `http_bind`。`GET /tasks` 返回最近一次成功同步到 MySQL 的任务 JSON 数组，包含 `description`、`next_notice_time`、`status`，以及笔记路径、行号、任务时间、日期和循环规则。接口没有内置认证；若要远程访问，请使用有认证的反向代理或受信网络，不要直接暴露到公网。
+
+```sh
+curl 'http://127.0.0.1:32575/tasks?from=2026-08-01&to=2026-09-01&pending=true&exclude_recurring=true&status=TODO'
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `from` / `to` | 按 `next_notice_time` 筛选，含起点、不含终点。支持按配置时区解析的 `YYYY-MM-DD`（当天零点），或带时区的 RFC 3339 时间（URL 中的 `+` 需写成 `%2B`）。有时间限制时不返回空时间。 |
+| `pending` | `true` 仅返回有下次提醒的任务；`false` 仅返回没有下次提醒的任务；不传则两者都返回。 |
+| `exclude_recurring` | `true` 排除带非空循环规则的任务（包括未支持的规则）。 |
+| `status` | `TODO`、`IN_PROGRESS`、`DONE`、`CANCELLED`，不区分大小写。 |
+
+`next_notice_time` 是最早尚未发送的提醒时刻，可能是补发窗口内已到点的时刻；没有可提醒时刻或状态不是 `TODO` 时为 `null`。MySQL 中按 UTC 存储，API 返回带配置时区偏移的时间，例如 `2026-08-28T09:00:00+08:00`。同步暂停时查询仍可读取最后成功同步的数据，但不会实际发送提醒。
 
 ## 打包和 systemd 安装
 

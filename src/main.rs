@@ -2,12 +2,12 @@ mod config;
 mod couch;
 mod db;
 mod e2ee;
+mod http;
 mod tasks;
 
 use anyhow::{Context, Result, bail};
 use config::{Config, endpoint, success};
 use fs2::FileExt;
-use sqlx::Connection;
 use std::{fs, sync::Arc, time::Duration};
 use tokio::{
     signal,
@@ -97,8 +97,7 @@ async fn notify(
     rx: &watch::Receiver<Option<Arc<Snapshot>>>,
 ) -> Result<()> {
     let now = chrono::Utc::now();
-    // Round to seconds: MySQL ledger and occurrence keys use Unix seconds.
-    let from = chrono::DateTime::from_timestamp(now.timestamp() - c.catch_up_secs, 0).unwrap();
+    let from = db::catch_up_start(now, c.catch_up_secs);
     let url = endpoint(&c.ntfy.url, &[&c.ntfy.topic])?;
     for reminder in db::due(conn, c.timezone, from, now)
         .await?
@@ -153,6 +152,13 @@ async fn run(c: Arc<Config>) -> Result<()> {
     };
     let client = config::http_client()?;
     let mut conn = db::connect(&c.mysql).await?;
+    db::refresh_next_notices(&mut conn, c.timezone, c.catch_up_secs, true).await?;
+    let listener = tokio::net::TcpListener::bind(c.http_bind)
+        .await
+        .with_context(|| format!("HTTP 服务监听 {} 失败", c.http_bind))?;
+    eprintln!("HTTP 数据服务监听于 {}", listener.local_addr()?);
+    let app = http::router(db::read_pool(&c.mysql)?, c.timezone);
+    let mut api = tokio::spawn(async move { axum::serve(listener, app).await });
     let (tx, mut rx) = watch::channel(None);
     let worker = tokio::spawn(sync_loop(client.clone(), c.clone(), tx));
     let mut term = signal::unix::signal(signal::unix::SignalKind::terminate())?;
@@ -167,22 +173,31 @@ async fn run(c: Arc<Config>) -> Result<()> {
             biased;
             _ = term.recv() => break,
             result = &mut ctrl_c => { result?; break; }
+            result = &mut api => {
+                result.context("HTTP 任务异常退出")?.context("HTTP 服务异常退出")?;
+                bail!("HTTP 服务意外停止");
+            }
             result = rx.changed() => {
                 result.context("同步工作任务意外退出")?;
                 let state = rx.borrow_and_update().clone();
                 healthy = state.is_some();
                 if let Some(snapshot) = state && current.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &snapshot)) {
-                    db::reconcile(&mut conn, &snapshot.tasks).await.context("写入 MySQL 快照失败")?;
+                    db::reconcile(&mut conn, &snapshot.tasks, c.timezone, c.catch_up_secs)
+                        .await.context("写入 MySQL 快照失败")?;
                     eprintln!("同步完成：{} 条任务", snapshot.tasks.len());
                     current = Some(snapshot);
                 }
             }
             _ = tick.tick() => {
-                if healthy { notify(&mut conn, &client, &c, &rx).await.context("检查/记录提醒失败")?; }
-                else { conn.ping().await.context("MySQL 心跳失败")?; }
+                if healthy {
+                    notify(&mut conn, &client, &c, &rx).await.context("检查/记录提醒失败")?;
+                }
+                db::refresh_next_notices(&mut conn, c.timezone, c.catch_up_secs, false)
+                    .await.context("刷新下次提醒时间失败")?;
             }
         }
     }
+    api.abort();
     // Let any in-flight blocking mirror operation finish before releasing the local lock.
     drop(rx);
     worker.await.context("同步工作任务退出异常")?;

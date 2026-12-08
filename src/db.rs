@@ -1,11 +1,15 @@
 use crate::{
     config::Mysql,
-    tasks::{Repeat, Task, due_slots},
+    tasks::{Repeat, Task, due_slots, next_slot},
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use chrono_tz::Tz;
-use sqlx::{Connection, MySqlConnection, Row};
+use sqlx::{
+    Connection, MySql, MySqlConnection, MySqlPool, QueryBuilder, Row, mysql::MySqlPoolOptions,
+};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 pub async fn connect(config: &Mysql) -> Result<MySqlConnection> {
     let database = config.database_identifier()?;
@@ -44,10 +48,31 @@ pub async fn connect(config: &Mysql) -> Result<MySqlConnection> {
             .await
             .context("初始化 MySQL 表失败")?;
     }
+    let column: Option<String> = sqlx::query_scalar("SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'obsidian_tasks' AND column_name = 'next_notice_time'")
+        .fetch_optional(&mut conn).await.context("检查 next_notice_time 列失败")?;
+    if column.is_none() {
+        sqlx::query("ALTER TABLE obsidian_tasks ADD COLUMN next_notice_time DATETIME NULL")
+            .execute(&mut conn)
+            .await
+            .context("添加 next_notice_time 列失败")?;
+    }
     Ok(conn)
 }
 
-pub async fn reconcile(conn: &mut MySqlConnection, tasks: &[Task]) -> Result<()> {
+pub fn read_pool(config: &Mysql) -> Result<MySqlPool> {
+    let options = config.connection_options()?.database(&config.database);
+    Ok(MySqlPoolOptions::new()
+        .max_connections(4)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_lazy_with(options))
+}
+
+pub async fn reconcile(
+    conn: &mut MySqlConnection,
+    tasks: &[Task],
+    tz: Tz,
+    catch_up_secs: i64,
+) -> Result<()> {
     let mut tx = conn.begin().await?;
     sqlx::query("UPDATE obsidian_tasks SET active = FALSE WHERE active = TRUE")
         .execute(&mut *tx)
@@ -67,8 +92,167 @@ pub async fn reconcile(conn: &mut MySqlConnection, tasks: &[Task]) -> Result<()>
     sqlx::query("DELETE FROM obsidian_tasks WHERE active = FALSE")
         .execute(&mut *tx)
         .await?;
+    update_next_notices(&mut tx, tz, catch_up_secs, true).await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[derive(serde::Serialize)]
+pub struct TaskRecord {
+    pub note_path: String,
+    pub line_no: u64,
+    pub status: String,
+    pub description: String,
+    pub task_time: String,
+    pub start_date: Option<NaiveDate>,
+    pub scheduled_date: Option<NaiveDate>,
+    pub due_date: Option<NaiveDate>,
+    pub recurrence: Option<String>,
+    pub next_notice_time: Option<DateTime<FixedOffset>>,
+}
+
+pub struct TaskFilter {
+    pub from: Option<DateTime<Utc>>,
+    pub to: Option<DateTime<Utc>>,
+    pub pending: Option<bool>,
+    pub exclude_recurring: bool,
+    pub status: Option<String>,
+}
+
+pub async fn list_tasks(pool: &MySqlPool, tz: Tz, filter: TaskFilter) -> Result<Vec<TaskRecord>> {
+    let mut query = QueryBuilder::<MySql>::new(
+        "SELECT note_path, line_no, status, description, task_time, start_date, scheduled_date, due_date, recurrence, next_notice_time FROM obsidian_tasks WHERE active = TRUE",
+    );
+    if let Some(from) = filter.from {
+        query
+            .push(" AND next_notice_time >= ")
+            .push_bind(from.naive_utc());
+    }
+    if let Some(to) = filter.to {
+        query
+            .push(" AND next_notice_time < ")
+            .push_bind(to.naive_utc());
+    }
+    if let Some(pending) = filter.pending {
+        query.push(if pending {
+            " AND next_notice_time IS NOT NULL"
+        } else {
+            " AND next_notice_time IS NULL"
+        });
+    }
+    if filter.exclude_recurring {
+        query.push(" AND recurrence IS NULL");
+    }
+    if let Some(status) = filter.status {
+        query.push(" AND status = ").push_bind(status);
+    }
+    query.push(" ORDER BY next_notice_time IS NULL, next_notice_time, note_path, line_no, id");
+    let rows = query.build().fetch_all(pool).await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(TaskRecord {
+                note_path: row.try_get("note_path")?,
+                line_no: row.try_get("line_no")?,
+                status: row.try_get("status")?,
+                description: row.try_get("description")?,
+                task_time: row
+                    .try_get::<NaiveTime, _>("task_time")?
+                    .format("%H:%M")
+                    .to_string(),
+                start_date: row.try_get("start_date")?,
+                scheduled_date: row.try_get("scheduled_date")?,
+                due_date: row.try_get("due_date")?,
+                recurrence: row.try_get("recurrence")?,
+                next_notice_time: row
+                    .try_get::<Option<NaiveDateTime>, _>("next_notice_time")?
+                    .map(|at| at.and_utc().with_timezone(&tz).fixed_offset()),
+            })
+        })
+        .collect()
+}
+
+pub async fn refresh_next_notices(
+    conn: &mut MySqlConnection,
+    tz: Tz,
+    catch_up_secs: i64,
+    full: bool,
+) -> Result<()> {
+    let mut tx = conn.begin().await?;
+    update_next_notices(&mut tx, tz, catch_up_secs, full).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn update_next_notices(
+    conn: &mut MySqlConnection,
+    tz: Tz,
+    catch_up_secs: i64,
+    full: bool,
+) -> Result<()> {
+    let now = Utc::now();
+    let from = catch_up_start(now, catch_up_secs);
+    if full {
+        sqlx::query("UPDATE obsidian_tasks SET next_notice_time = NULL WHERE status <> 'TODO' AND next_notice_time IS NOT NULL")
+            .execute(&mut *conn).await?;
+    }
+    let mut query = QueryBuilder::<MySql>::new(
+        "SELECT id, task_time, start_date, scheduled_date, due_date, recurrence, next_notice_time FROM obsidian_tasks WHERE active = TRUE AND status = 'TODO'",
+    );
+    if !full {
+        // Only eligible or expired entries could change since the last refresh.
+        query
+            .push(" AND next_notice_time <= ")
+            .push_bind(now.naive_utc());
+    }
+    let rows = query.build().fetch_all(&mut *conn).await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut sent: HashMap<Vec<u8>, HashSet<i64>> = HashMap::new();
+    for (id, at) in sqlx::query_as(
+        "SELECT task_id, scheduled_at FROM obsidian_reminders WHERE scheduled_at >= ?",
+    )
+    .bind(from.timestamp())
+    .fetch_all(&mut *conn)
+    .await?
+    {
+        sent.entry(id).or_default().insert(at);
+    }
+    for row in rows {
+        let id: Vec<u8> = row.try_get("id")?;
+        let time = row.try_get("task_time")?;
+        let dates = [
+            row.try_get("start_date")?,
+            row.try_get("scheduled_date")?,
+            row.try_get("due_date")?,
+        ];
+        let recurrence: Option<String> = row.try_get("recurrence")?;
+        let repeat = recurrence.as_deref().and_then(Repeat::parse);
+        let mut next = next_slot(dates, time, repeat, tz, from);
+        while let Some(at) = next {
+            if !sent
+                .get(&id)
+                .is_some_and(|slots| slots.contains(&at.timestamp()))
+            {
+                break;
+            }
+            next = next_slot(dates, time, repeat, tz, at + chrono::TimeDelta::seconds(1));
+        }
+        let next = next.map(|at| at.naive_utc());
+        if next != row.try_get::<Option<NaiveDateTime>, _>("next_notice_time")? {
+            sqlx::query("UPDATE obsidian_tasks SET next_notice_time = ? WHERE id = ?")
+                .bind(next)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+pub fn catch_up_start(now: DateTime<Utc>, catch_up_secs: i64) -> DateTime<Utc> {
+    // The reminder ledger stores Unix seconds.
+    DateTime::from_timestamp(now.timestamp() - catch_up_secs, 0).unwrap()
 }
 
 pub struct Reminder {

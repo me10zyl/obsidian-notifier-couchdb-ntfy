@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use chrono_tz::Tz;
 use reqwest::Url;
 use serde::Deserialize;
-use std::{path::PathBuf, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +19,8 @@ pub struct Config {
     pub poll_interval_secs: u64,
     #[serde(default = "grace")]
     pub catch_up_secs: i64,
+    #[serde(default = "http_bind")]
+    pub http_bind: SocketAddr,
 }
 
 #[derive(Deserialize)]
@@ -91,6 +93,9 @@ fn poll_interval() -> u64 {
 }
 fn grace() -> i64 {
     600
+}
+fn http_bind() -> SocketAddr {
+    ([127, 0, 0, 1], 32575).into()
 }
 
 pub fn endpoint(base: &str, segments: &[&str]) -> Result<Url> {

@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS obsidian_tasks (
     scheduled_date DATE NULL,
     due_date DATE NULL,
     recurrence TEXT NULL,
+    next_notice_time DATETIME NULL,
     active BOOLEAN NOT NULL DEFAULT TRUE,
     INDEX ix_start (status, start_date),
     INDEX ix_scheduled (status, scheduled_date),
