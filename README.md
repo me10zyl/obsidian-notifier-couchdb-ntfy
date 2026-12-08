@@ -1,6 +1,7 @@
 # Obsidian Notifier
 
-独立的 Rust/Linux 服务：**Obsidian Self-hosted LiveSync → CouchDB → Markdown 任务 → MySQL → ntfy**。Obsidian 关闭后也能提醒；该服务不安装进 Obsidian，不写回笔记。
+独立的 Rust/Linux 服务，读取Obsidian中的任务进行ntfy通知：**Obsidian Self-hosted LiveSync → CouchDB → Markdown 任务 → MySQL → ntfy**。Obsidian 关闭后也能提醒；该服务不安装进 Obsidian，不写回笔记。
+
 
 ## LiveSync 同步方式
 
@@ -76,15 +77,6 @@ sudo journalctl -u obsidian-notifier -f
 
 需要 systemd ≥ 247（`LoadCredential=`）；服务以动态非 root 用户运行，可选镜像目录应位于 `/var/lib/obsidian-notifier/` 下。修改 YAML 后执行 `sudo systemctl restart obsidian-notifier`。
 
-## 使用 rsync 更新服务器
-
-首次部署仍按上面的 systemd 安装步骤配置服务。后续可运行：
-
-```sh
-SSH_HOST=placeholder ./scripts/deploy.sh
-```
-
-将 `placeholder` 替换为服务器域名、IPv4 地址或 SSH 别名；非标准端口可设置 `SSH_PORT`。脚本会先调用 `package.sh` 构建并打包，成功后使用本机 `~/.ssh/id_rsa` 以 `root` 登录（服务器仅安装对应公钥），将安装包同步到 `/root/tomcat/obsidian-notifier-couchdb-ntfy/`，并直接解压到该目录，不创建子目录。新二进制会先校验现有 YAML，再替换 `/usr/local/bin/obsidian-notifier` 并执行 `systemctl restart obsidian-notifier.service`；不会上传或覆盖服务器上的配置。若部署 MUSL 包，将 `x86_64-unknown-linux-musl` 作为 `deploy.sh` 的参数。
 
 ### LiveSync E2EE
 
